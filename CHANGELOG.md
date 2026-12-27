@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — 2026-12-27
+
+- Add `CITATION.cff` software citation metadata (`cff-version: 1.2.0`) for Zenodo DOI archiving.
+- Refresh pinned `contracts/openapi.yaml` snapshot against the published PopNow OpenAPI contract.
+
 ## 0.3.0 — 2026-11-03
 
 - Support the expanded live model catalog and embedding task outputs, including measured input usage.

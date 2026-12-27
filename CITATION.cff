@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "PopNow Go SDK"
+message: "If you use the PopNow Go SDK in your research, benchmarks, or software, please cite it using the metadata below."
+type: software
+authors:
+  - name: "PopNow AI, LLC"
+    website: "https://popnow.ai"
+    email: "support@popnow.ai"
+repository-code: "https://github.com/popnow-ai/popnow-go"
+url: "https://popnow.ai"
+abstract: >-
+  Official zero-dependency Go SDK for the PopNow AI API, supporting AI video, image,
+  music, speech, and embedding generation with fail-closed USD spend guards, file uploads,
+  asset management, and constant-time HMAC-SHA256 webhook verification.
+keywords:
+  - popnow
+  - go-sdk
+  - ai-video
+  - ai-image
+  - ai-music
+  - generative-ai
+  - api-client
+license: MIT
+version: "0.3.1"
+date-released: "2026-12-27"

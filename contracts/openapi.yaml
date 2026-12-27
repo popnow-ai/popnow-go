@@ -5,13 +5,14 @@ info:
   description: |
     Contract for the PopNow developer API (`https://api.popnow.ai/api/v1`).
 
-    Generate images, video and audio using an independent API USD wallet, and call chat
+    Generate images, video and audio billed in USD to your PopNow balance, and call chat
     models through the standard OpenAI, Anthropic and Gemini chat protocols. Every
     operation requires a Bearer API key created in the developer console (https://popnow.ai/api/console).
     Every JSON response uses the `{code,msg,data,request_id}` envelope. A successful HTTP response has
     `code: 200`; asynchronous task success or failure is expressed by `data.state`, not by the envelope code.
 
-    Billing: all API media and chat calls use exact USD from the API balance behind the key, with nanodollar precision.
+    Billing: all API media and chat calls are charged in exact USD, with nanodollar precision, to the PopNow balance of the
+    account that owns the key. It is the same balance the account uses on popnow.ai (1 credit = $0.001).
     Recommended fields include `maxChargeUsd`, `expectedCostUsd`, `estimatedCostUsd`, `costUsd`.
     Existing USD fields remain aliases. Credit fields remain deprecated display projections, not billing units.
 
@@ -37,7 +38,9 @@ tags:
   - name: Assets
     description: Long-term private asset library. Saved files are kept until you delete them and are referenced as popnow://a/<id> in generation requests made with keys of the same workspace. A personal key reaches your personal library; a team workspace key reaches that team's shared library. Only short private previews are ever returned; there are no public links. Storage unlocks with the account owner's lifetime credit purchases.
   - name: Recipes
-    description: Your saved recipes and workflows from popnow.ai (and the ones your team shares with you), runnable with one call; and your Poppie skills, readable as instructions. Runs require explicit USD approval and use the independent API wallet. Each step enforces the API key model and spend limits.
+    description: Your saved recipes and workflows from popnow.ai (and the ones your team shares with you), runnable with one call; and your Poppie skills, readable as instructions. Runs require explicit USD approval and are charged to your PopNow balance. Each step enforces the API key model and spend limits.
+  - name: Productions
+    description: "One piece of work with one USD budget approved up front. Open a production with a quote and a confirmation, then pass its id as productionId to createTask: every task's hold also counts against the production's remaining budget, so no task can take it past the approved total. Opening holds and charges nothing; each task is still held and billed on your PopNow balance. Personal API keys only, and only the key that opened a production can read, spend from, raise or close it."
   - name: Agent Skills
     description: "Installable skill presets for AI coding agents (Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot, Windsurf and more than 20 others): list and search the catalog, read one skill's install folders and commands, and download the package with your key. Installing is free; steps that generate images, video, music or voice through PopNow are billed like any other task and quoted first."
   - name: OpenAI Compatible
@@ -111,6 +114,14 @@ paths:
         ID. Reusing the key with different request semantics also returns
         `409 Conflict`. Callbacks are optional and are validated against
         private/loopback destinations before acceptance.
+
+        With `productionId` (see Productions), the hold also counts against that production's remaining budget.
+        Extra failures: 400 when productions are not enabled for this account, the id is longer than 40 characters,
+        the key belongs to no workspace, or the production is not in USD (`production_currency`); 403 for team API keys;
+        404 `production_not_found`; 409 `production_closed` or `production_expired`, or when the `Idempotency-Key` already
+        created a task outside this production; 402 with code `40202` and `production_budget_exceeded` when the hold is more
+        than the production has left (`data` adds `budgetUsd`, `spentUsd`, `reservedUsd` and `remainingUsd`). Replaying the
+        original `Idempotency-Key` returns the original task even after the production has ended.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
         - $ref: "#/components/parameters/PopNowRetention"
@@ -189,6 +200,12 @@ paths:
           $ref: "#/components/responses/PaymentRequired"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "`production_not_found`: `productionId` names a production that does not exist or was opened by another API key."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
         "409":
           $ref: "#/components/responses/Conflict"
         "413":
@@ -2652,6 +2669,570 @@ paths:
           $ref: "#/components/responses/ServerError"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/productions:
+    post:
+      tags:
+        - Productions
+      operationId: openProduction
+      summary: Quote or open a production with a USD budget
+      description: |
+        Two calls. First send `budgetUsd` (and optional `title` and `project`) without `quoteId`: HTTP 200 returns
+        `needsConfirmation: true`, a `quoteId` valid for 30 minutes and `availableUsd`. Nothing is opened, held or charged,
+        and no `Idempotency-Key` is needed.
+        After the budget is approved, send the same body plus `quoteId` (optionally `maxUsd`, which must equal `budgetUsd`)
+        with an `Idempotency-Key` header. HTTP 201 returns the open production; replaying the same key and body returns the
+        same production, also with 201. A `quoteId` opens one production only.
+        Opening checks that your PopNow balance covers the budget but holds nothing. Each task you run in the production
+        is held and settled on your balance as usual; the production caps their total. A production ends after 24 hours
+        without activity or 7 days after it opened, whichever comes first, and at most 20 can be open at once per account.
+        Budgets are at most $10,000. Amounts are USD decimal strings; JSON numbers and unknown fields are rejected.
+        Personal API keys only. An older key that belongs to no workspace returns 400; create a new key in the console.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Required when confirming (with `quoteId`), 1 to 100 characters. Not used for the quote.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenProductionRequest"
+            examples:
+              quote:
+                $ref: "#/components/examples/ProductionOpenQuoteRequest"
+              confirm:
+                $ref: "#/components/examples/ProductionOpenConfirmRequest"
+      responses:
+        "200":
+          description: "Quote: nothing is opened or held. Show the budget, then confirm with the quoteId."
+          headers:
+            Cache-Control:
+              description: Production views are caller-specific and never cached.
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - code
+                  - msg
+                  - data
+                properties:
+                  code:
+                    type: integer
+                    const: 200
+                  msg:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/ProductionOpenQuote"
+              examples:
+                quote:
+                  $ref: "#/components/examples/ProductionOpenQuote"
+        "201":
+          description: The production is open (also returned when the same Idempotency-Key and body are replayed).
+          headers:
+            Cache-Control:
+              description: Production views are caller-specific and never cached.
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - code
+                  - msg
+                  - data
+                properties:
+                  code:
+                    type: integer
+                    const: 200
+                  msg:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/ProductionOpened"
+              examples:
+                opened:
+                  $ref: "#/components/examples/ProductionOpened"
+        "400":
+          description: "Invalid JSON, an unknown field or a trailing value; `title` over 120 or `project` over 128 characters; a missing or longer than 100 character `Idempotency-Key` when confirming; an older key without a workspace. `production_budget_invalid`: `budgetUsd` is missing, not a positive USD decimal string, or above 10000. `production_currency`: `currency` is not USD. `production_confirmation`: the `quoteId` does not match this body, or `maxUsd` differs from `budgetUsd`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: "Code `40201`: the budget is more than your available PopNow balance (checked on both calls)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "403":
+          description: A team API key (productions take personal API keys only), a read-only key, or the key's IP allow-list, region or account check failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          description: Productions are not enabled for this account (no `data`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          description: "`production_confirmation`: the `quoteId` expired or already opened a production under another `Idempotency-Key`; request a new quote. `production_limit`: 20 productions are already open. Without `data`: the `Idempotency-Key` was used with a different body."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - Productions
+      operationId: listProductions
+      summary: List the productions this API key opened
+      description: |
+        Newest first. Only productions opened with the calling API key are listed, over REST or the developer MCP.
+        Reading does not count as activity. A production past its 24-hour idle or 7-day limit is listed as expired even
+        before it is swept.
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - open
+              - closed
+              - expired
+        - name: limit
+          in: query
+          required: false
+          description: 1 to 100, default 20. Larger values return 100.
+          schema:
+            type: integer
+            minimum: 1
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: "`nextCursor` from the previous page."
+          schema:
+            type: string
+      responses:
+        "200":
+          description: One page of productions. nextCursor is omitted on the last page.
+          headers:
+            Cache-Control:
+              description: Production views are caller-specific and never cached.
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - code
+                  - msg
+                  - data
+                properties:
+                  code:
+                    type: integer
+                    const: 200
+                  msg:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/ProductionList"
+              examples:
+                page:
+                  $ref: "#/components/examples/ProductionList"
+        "400":
+          description: Invalid `state`, a `limit` that is not a positive integer, or an invalid `cursor`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: A team API key (productions take personal API keys only), or the key's IP allow-list, region or account check failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          description: Productions are not enabled for this account (no `data`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/v1/productions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Production id (prod_...).
+        schema:
+          type: string
+          maxLength: 40
+    get:
+      tags:
+        - Productions
+      operationId: getProduction
+      summary: Get one production
+      description: |
+        The production's budget, spent, held (`reservedUsd`) and remaining amounts in USD, and when it ends.
+        `endedBy` and `endedAt` appear once it is closed or expired. Reading does not count as activity.
+      responses:
+        "200":
+          description: The production.
+          headers:
+            Cache-Control:
+              description: Production views are caller-specific and never cached.
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - code
+                  - msg
+                  - data
+                properties:
+                  code:
+                    type: integer
+                    const: 200
+                  msg:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/Production"
+              examples:
+                closed:
+                  $ref: "#/components/examples/ProductionClosed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: A team API key (productions take personal API keys only), or the key's IP allow-list, region or account check failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          description: "`production_not_found`: the production does not exist or was opened by another API key. Without `data`: productions are not enabled for this account."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/v1/productions/{id}/events:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Production id (prod_...).
+        schema:
+          type: string
+          maxLength: 40
+    get:
+      tags:
+        - Productions
+      operationId: listProductionEvents
+      summary: List a production's activity
+      description: |
+        Oldest first: opened, each task's hold (call_submitted), charge (call_settled) and refund (call_refunded), budget raises,
+        and the end. Each event carries the amount it moved and the production's totals after it. Price checks are not listed.
+        Pass the last event's id as `after` (or `nextCursor`) for the next page; an id that is not in this production returns
+        an empty page.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: Event id (pev_...) to continue after.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: 1 to 200, default 50. Larger values return 200.
+          schema:
+            type: integer
+            minimum: 1
+            default: 50
+      responses:
+        "200":
+          description: One page of events. nextCursor is omitted on the last page.
+          headers:
+            Cache-Control:
+              description: Production views are caller-specific and never cached.
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - code
+                  - msg
+                  - data
+                properties:
+                  code:
+                    type: integer
+                    const: 200
+                  msg:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/ProductionEventList"
+              examples:
+                page:
+                  $ref: "#/components/examples/ProductionEvents"
+        "400":
+          description: A `limit` that is not a positive integer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: A team API key (productions take personal API keys only), or the key's IP allow-list, region or account check failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          description: "`production_not_found`: the production does not exist or was opened by another API key. Without `data`: productions are not enabled for this account."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/v1/productions/{id}/budget:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Production id (prod_...).
+        schema:
+          type: string
+          maxLength: 40
+    post:
+      tags:
+        - Productions
+      operationId: raiseProductionBudget
+      summary: Quote or raise a production's total budget
+      description: |
+        `budgetUsd` is the new total, not an increase, and must be above the current total. First send it without `quoteId`:
+        HTTP 200 returns `needsConfirmation: true`, `currentBudgetUsd`, `newBudgetUsd` and a `quoteId` valid for 30 minutes;
+        nothing changes. After approval, send the same body plus `quoteId` (optionally `maxUsd`, equal to `budgetUsd`) with an
+        `Idempotency-Key` header: HTTP 200 returns `needsConfirmation: false` and the updated production. Repeating a confirmed
+        `quoteId` returns the production again without raising twice. The quote is bound to the total it was issued against;
+        if the budget changed since, request a new one. Your PopNow balance must cover the new total minus what is already
+        spent and held. Raising counts as activity but does not extend the 7-day limit.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Required when confirming (with `quoteId`), 1 to 100 characters. Not used for the quote.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RaiseProductionBudgetRequest"
+            examples:
+              quote:
+                $ref: "#/components/examples/ProductionRaiseQuoteRequest"
+              confirm:
+                $ref: "#/components/examples/ProductionRaiseConfirmRequest"
+      responses:
+        "200":
+          description: A quote (needsConfirmation true) or the raised production (needsConfirmation false).
+          headers:
+            Cache-Control:
+              description: Production views are caller-specific and never cached.
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - code
+                  - msg
+                  - data
+                properties:
+                  code:
+                    type: integer
+                    const: 200
+                  msg:
+                    type: string
+                  data:
+                    oneOf:
+                      - $ref: "#/components/schemas/ProductionBudgetQuote"
+                      - $ref: "#/components/schemas/ProductionOpened"
+              examples:
+                quote:
+                  $ref: "#/components/examples/ProductionRaiseQuote"
+                raised:
+                  $ref: "#/components/examples/ProductionRaised"
+        "400":
+          description: "Invalid JSON or an unknown field; a missing or longer than 100 character `Idempotency-Key` when confirming; an older key without a workspace. `production_budget_invalid`: `budgetUsd` is not a positive USD decimal string, not above the current total, or above 10000. `production_currency`: `currency` is not USD. `production_confirmation`: the `quoteId` does not match this production and total, or `maxUsd` differs from `budgetUsd`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: "Code `40201`: your available PopNow balance does not cover the new total minus what is already spent and held."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "403":
+          description: A team API key (productions take personal API keys only), a read-only key, or the key's IP allow-list, region or account check failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          description: "`production_not_found`: the production does not exist or was opened by another API key. Without `data`: productions are not enabled for this account."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          description: "`production_closed` or `production_expired`: the production has ended. `production_confirmation`: the `quoteId` expired or the total changed since it was issued; request a new quote."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/v1/productions/{id}/close:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Production id (prod_...).
+        schema:
+          type: string
+          maxLength: 40
+    post:
+      tags:
+        - Productions
+      operationId: closeProduction
+      summary: Close a production
+      description: |
+        Ends the production now (`endedBy: agent`). Tasks already running finish and settle as usual; no new task can use it.
+        Closing an already closed production returns it unchanged. The body is empty or `{}`.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: 1 to 100 characters.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: The closed production.
+          headers:
+            Cache-Control:
+              description: Production views are caller-specific and never cached.
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - code
+                  - msg
+                  - data
+                properties:
+                  code:
+                    type: integer
+                    const: 200
+                  msg:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/Production"
+              examples:
+                closed:
+                  $ref: "#/components/examples/ProductionClosed"
+        "400":
+          description: A missing or longer than 100 character `Idempotency-Key`, or a body that is not empty or `{}`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: A team API key (productions take personal API keys only), a read-only key, or the key's IP allow-list, region or account check failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          description: "`production_not_found`: the production does not exist or was opened by another API key. Without `data`: productions are not enabled for this account."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          description: "`production_expired`: the production already ended after 24 hours without activity or 7 days."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
 components:
   securitySchemes:
     bearerAuth:
@@ -2965,7 +3546,7 @@ components:
               description: Human-readable explanation, English unless `Accept-Language` or the account's API error language selects another supported language. Never parse it; branch on `code`.
             data:
               type: object
-              description: "Present only when the failure carries a machine-readable reason; otherwise absent. `code`, the HTTP status and `msg` are the same with or without it. `asset_library_locked` (400): the asset library opens after the first top-up. `asset_library_full` (400): the allowance is full. `asset_file_too_large` (400): the file is above the plan's per-file limit. `asset_daily_limit` (429): the daily number of new assets is reached; honour `Retry-After`. `asset_storage_full` (503): storage is full across the platform. `asset_permission_denied` (403): the caller's team role does not allow this change. `asset_workspace_forbidden` (403): this key or workspace cannot reach that library. `adult_content`, `minor_safety` and `image_rejected` (400): the content safety gate declined the prompt or an input image before anything was charged. New values may be added; treat unknown values like an absent reason."
+              description: "Present only when the failure carries a machine-readable reason; otherwise absent. `code`, the HTTP status and `msg` are the same with or without it. `asset_library_locked` (400): the asset library opens after the first top-up. `asset_library_full` (400): the allowance is full. `asset_file_too_large` (400): the file is above the plan's per-file limit. `asset_daily_limit` (429): the daily number of new assets is reached; honour `Retry-After`. `asset_storage_full` (503): storage is full across the platform. `asset_permission_denied` (403): the caller's team role does not allow this change. `asset_workspace_forbidden` (403): this key or workspace cannot reach that library. `adult_content`, `minor_safety` and `image_rejected` (400): the content safety gate declined the prompt or an input image before anything was charged. `text_too_long` (400): the text is over the length limit or packed with hidden characters; `param` names the input field to shorten, and nothing was charged. `production_not_found` (404): the production does not exist or was opened by another API key. `production_closed` and `production_expired` (409): the production has ended. `production_budget_exceeded` (402, code `40202`): the task's hold is more than the production has left; `data` adds `budgetUsd`, `spentUsd`, `reservedUsd` and `remainingUsd`. `production_budget_invalid` (400): the budget is not a positive USD amount within $10,000, or not above the current total. `production_currency` (400): productions on this API are USD only. `production_limit` (409): 20 productions are already open. `production_confirmation` (400 or 409): the `quoteId` does not match the request (400), or expired or was already used (409); request a new quote. New values may be added; treat unknown values like an absent reason."
               required:
                 - reason
               properties:
@@ -2994,6 +3575,8 @@ components:
                     - agent_skill_turns
                     - price_changed
                     - agent_project_budget
+                    - agent_memory_conflict
+                    - agent_media_disabled
                     - web_fetch
                     - team_role_cannot_spend
                     - team_allowance_reached
@@ -3012,6 +3595,52 @@ components:
                     - mfa_required
                     - model_unavailable
                     - model_retired
+                    - claim_daily_limit
+                    - claim_monthly_limit
+                    - story_not_allowed
+                    - password_rejected
+                    - human_verification_required
+                    - photo_shoot_unavailable
+                    - localize_no_audio
+                    - localize_too_long
+                    - localize_not_video
+                    - localize_unreadable
+                    - localize_sample_not_billable
+                    - localize_consent_required
+                    - localize_redub_unavailable
+                    - localize_redub_too_long
+                    - preview_limit
+                    - grade_limit
+                    - production_not_found
+                    - production_closed
+                    - production_expired
+                    - production_budget_exceeded
+                    - production_budget_invalid
+                    - production_currency
+                    - production_limit
+                    - production_confirmation
+                    - unsupported_voice
+                    - voice_revoked
+                    - text_too_long
+                param:
+                  type: string
+                  description: Only with text_too_long. The input field to shorten, such as `prompt` or `lyrics`.
+                budgetUsd:
+                  allOf:
+                    - $ref: "#/components/schemas/USDString"
+                  description: Only with production_budget_exceeded.
+                spentUsd:
+                  allOf:
+                    - $ref: "#/components/schemas/USDString"
+                  description: Only with production_budget_exceeded.
+                reservedUsd:
+                  allOf:
+                    - $ref: "#/components/schemas/USDString"
+                  description: Only with production_budget_exceeded.
+                remainingUsd:
+                  allOf:
+                    - $ref: "#/components/schemas/USDString"
+                  description: Only with production_budget_exceeded.
     CreateTaskRequest:
       type: object
       required:
@@ -3027,7 +3656,21 @@ components:
             - alibaba/happyhorse-1.1/image-to-video
             - alibaba/happyhorse-1.1/reference-to-video
             - alibaba/happyhorse-1.1/text-to-video
+            - alibaba/happywan-prime/image-to-video
+            - alibaba/happywan-prime/reference-to-video
+            - alibaba/happywan-prime/text-to-video
+            - alibaba/happywan-prime/video-edit
+            - alibaba/happywan-prime/video-extend
+            - alibaba/happywan/image-to-video
+            - alibaba/happywan/reference-to-video
+            - alibaba/happywan/text-to-video
+            - alibaba/happywan/video-edit
+            - alibaba/happywan/video-extend
             - alibaba/qwen-3-tts/text-to-speech
+            - alibaba/qwen-audio-3.0-tts-flash/text-to-speech
+            - alibaba/qwen-audio-3.0-tts-plus/text-to-speech
+            - alibaba/qwen-audio-3.1-tts-flash/text-to-speech
+            - alibaba/qwen-audio-3.1-tts-plus/text-to-speech
             - alibaba/qwen-image-1.0-lora/edit
             - alibaba/qwen-image-1.0-lora/text-to-image
             - alibaba/qwen-image-2.1-lora/edit
@@ -3054,6 +3697,7 @@ components:
             - alibaba/wan-2.1-lora/video-edit
             - alibaba/wan-2.2-5b-lora/image-to-video
             - alibaba/wan-2.2-5b-lora/text-to-video
+            - alibaba/wan-2.2-animate-2/character-animation
             - alibaba/wan-2.2-animate/character-animation
             - alibaba/wan-2.2-image-lora/text-to-image
             - alibaba/wan-2.2-lora/image-to-video
@@ -3071,11 +3715,16 @@ components:
             - alibaba/wan-2.6/text-to-video
             - alibaba/wan-2.7-pro/edit
             - alibaba/wan-2.7-pro/text-to-image
+            - alibaba/wan-2.7-video/image-to-video
+            - alibaba/wan-2.7-video/reference-to-video
+            - alibaba/wan-2.7-video/text-to-video
+            - alibaba/wan-2.7-video/video-edit
             - alibaba/wan-2.7/edit
             - alibaba/wan-2.7/text-to-image
             - alibaba/wan-3.0-prime/image-to-video
             - alibaba/wan-3.0-prime/reference-to-video
             - alibaba/wan-3.0-prime/text-to-video
+            - alibaba/wan-3.0-prime/video-edit
             - alibaba/wan-3.0-prime/video-extend
             - alibaba/wan-3.0-pro-prime/image-to-video
             - alibaba/wan-3.0-pro-prime/reference-to-video
@@ -3088,16 +3737,23 @@ components:
             - alibaba/wan-3.0/image-to-video
             - alibaba/wan-3.0/reference-to-video
             - alibaba/wan-3.0/text-to-video
+            - alibaba/wan-3.0/video-edit
             - alibaba/wan-3.0/video-extend
             - alibaba/z-image-base-lora/edit
             - alibaba/z-image-base-lora/text-to-image
             - alibaba/z-image-turbo-lora/edit
             - alibaba/z-image-turbo-lora/text-to-image
             - alibaba/z-image-turbo/text-to-image
+            - apple/depth-pro-2-video/video-edit
+            - apple/depth-pro-2/edit
             - black-forest-labs/flux-1-dev-controlnet-lora/text-to-image
             - black-forest-labs/flux-1-dev-lora/edit
             - black-forest-labs/flux-1-dev-lora/text-to-image
             - black-forest-labs/flux-1-fill-dev-lora/edit
+            - black-forest-labs/flux-1-kontext-max/edit
+            - black-forest-labs/flux-1-kontext-max/text-to-image
+            - black-forest-labs/flux-1-kontext-pro/edit
+            - black-forest-labs/flux-1-kontext-pro/text-to-image
             - black-forest-labs/flux-1-krea-dev-lora/edit
             - black-forest-labs/flux-1-krea-dev-lora/text-to-image
             - black-forest-labs/flux-1-schnell-lora/edit
@@ -3124,6 +3780,8 @@ components:
             - black-forest-labs/flux-2-max/text-to-image
             - black-forest-labs/flux-2-pro/edit
             - black-forest-labs/flux-2-pro/text-to-image
+            - black-forest-labs/flux-3-image/edit
+            - black-forest-labs/flux-3-image/text-to-image
             - black-forest-labs/flux-3-klein-base-lora/edit
             - black-forest-labs/flux-3-klein-base-lora/text-to-image
             - black-forest-labs/flux-3-klein-base/edit
@@ -3132,30 +3790,66 @@ components:
             - black-forest-labs/flux-3-klein-lora/text-to-image
             - black-forest-labs/flux-3-klein/edit
             - black-forest-labs/flux-3-klein/text-to-image
+            - black-forest-labs/flux-3.1-image/edit
+            - black-forest-labs/flux-3.1-image/text-to-image
+            - black-forest-labs/flux-3.1-video/image-to-video
+            - black-forest-labs/flux-3.1-video/reference-to-video
+            - black-forest-labs/flux-3.1-video/text-to-video
+            - black-forest-labs/flux-3.1-video/video-edit
             - black-forest-labs/flux-3/image-to-video
             - black-forest-labs/flux-3/text-to-video
             - black-forest-labs/flux-3/upscale
             - black-forest-labs/flux-3/video-extend
+            - bria/rmbg-3.0/edit
+            - bytedance/lip-sync/lip-sync
+            - bytedance/omnihuman-1.5/talking-avatar
             - bytedance/omnihuman-2.0/talking-avatar
+            - bytedance/seed-asr-2.0/speech-to-text
             - bytedance/seed-audio-1.0/text-to-audio
+            - bytedance/seed-audio-1.5/audio-separation
+            - bytedance/seed-audio-1.5/text-to-audio
+            - bytedance/seed-audio-1.5/video-to-audio
+            - bytedance/seed-audio-1.5/video-translate
             - bytedance/seed-speech-2.0/text-to-speech
+            - bytedance/seed-speech-3.0/text-to-speech
             - bytedance/seed3d-2.0/image-to-3d
+            - bytedance/seed3d-3.0/image-to-3d
             - bytedance/seedance-2.0-fast/image-to-video
             - bytedance/seedance-2.0-fast/reference-to-video
             - bytedance/seedance-2.0-fast/text-to-video
+            - bytedance/seedance-2.0-fast/video-edit
             - bytedance/seedance-2.0-fast/video-extend
             - bytedance/seedance-2.0-mini/image-to-video
             - bytedance/seedance-2.0-mini/reference-to-video
             - bytedance/seedance-2.0-mini/text-to-video
+            - bytedance/seedance-2.0-mini/video-edit
             - bytedance/seedance-2.0-mini/video-extend
             - bytedance/seedance-2.0/image-to-video
             - bytedance/seedance-2.0/reference-to-video
             - bytedance/seedance-2.0/text-to-video
+            - bytedance/seedance-2.0/video-edit
             - bytedance/seedance-2.0/video-extend
+            - bytedance/seedance-2.5-flash/image-to-video
+            - bytedance/seedance-2.5-flash/reference-to-video
+            - bytedance/seedance-2.5-flash/text-to-video
+            - bytedance/seedance-2.5-flash/video-edit
+            - bytedance/seedance-2.5-flash/video-extend
             - bytedance/seedance-2.5/image-to-video
             - bytedance/seedance-2.5/reference-to-video
             - bytedance/seedance-2.5/text-to-video
+            - bytedance/seedance-2.5/upscale
+            - bytedance/seedance-2.5/video-edit
             - bytedance/seedance-2.5/video-extend
+            - bytedance/seedance-2.6-flash/image-to-video
+            - bytedance/seedance-2.6-flash/reference-to-video
+            - bytedance/seedance-2.6-flash/text-to-video
+            - bytedance/seedance-2.6-flash/video-edit
+            - bytedance/seedance-2.6-flash/video-extend
+            - bytedance/seedance-2.6/image-to-video
+            - bytedance/seedance-2.6/reference-to-video
+            - bytedance/seedance-2.6/text-to-video
+            - bytedance/seedance-2.6/video-edit
+            - bytedance/seedance-2.6/video-extend
             - bytedance/seedream-4.0/edit
             - bytedance/seedream-4.0/text-to-image
             - bytedance/seedream-4.5/edit
@@ -3168,6 +3862,9 @@ components:
             - bytedance/seedream-5.0-pro/edit
             - bytedance/seedream-5.0-pro/layer-decomposition
             - bytedance/seedream-5.0-pro/text-to-image
+            - bytedance/seedream-5.5/edit
+            - bytedance/seedream-5.5/layer-decomposition
+            - bytedance/seedream-5.5/text-to-image
             - bytedance/seedvr2-video/upscale
             - circlestone-labs/anima-turbo-lora/edit
             - circlestone-labs/anima-turbo-lora/text-to-image
@@ -3175,16 +3872,35 @@ components:
             - circlestone-labs/anima-turbo/text-to-image
             - comfyui/openjutsu-character-swap/video-edit
             - comfyui/openjutsu-object-swap/video-edit
-            - google/gemini-2.5-pro-tts/text-to-speech
+            - elevenlabs/audio-isolation/audio-to-audio
+            - elevenlabs/dubbing/audio-to-audio
+            - elevenlabs/dubbing/video-translate
+            - elevenlabs/scribe-v3/speech-to-text
+            - elevenlabs/sound-effects-v3/text-to-audio
+            - elevenlabs/v4-turbo/text-to-speech
+            - elevenlabs/v4/text-to-speech
+            - elevenlabs/voice-changer/audio-to-audio
             - google/gemini-3.8-flash-lite-tts/text-to-speech
             - google/gemini-3.8-flash-tts/text-to-speech
-            - google/gemini-omni-1.1-flash/image-to-video
-            - google/gemini-omni-1.1-flash/reference-to-video
-            - google/gemini-omni-1.1-flash/text-to-video
+            - google/gemini-omni-1.2-flash/image-to-video
+            - google/gemini-omni-1.2-flash/reference-to-video
+            - google/gemini-omni-1.2-flash/text-to-video
+            - google/gemini-omni-1.2-flash/video-edit
+            - google/lyria-3.5/audio-cover
+            - google/lyria-3.5/audio-extend
+            - google/lyria-3.5/audio-inpaint
+            - google/lyria-3.5/text-to-audio
+            - google/nano-banana-2-lite/edit
+            - google/nano-banana-2-lite/text-to-image
             - google/nano-banana-2.1/edit
             - google/nano-banana-2.1/text-to-image
             - google/nano-banana-2/edit
             - google/nano-banana-2/text-to-image
+            - google/nano-banana-3/edit
+            - google/nano-banana-3/layer-decomposition
+            - google/nano-banana-3/svg-layering
+            - google/nano-banana-3/text-to-image
+            - google/nano-banana-3/upscale
             - google/nano-banana-pro/edit
             - google/nano-banana-pro/text-to-image
             - google/veo-3.1-fast/image-to-video
@@ -3199,12 +3915,26 @@ components:
             - google/veo-3.1/text-to-video
             - google/veo-3.1/video-extend
             - heartmula/transcribe/speech-to-text
+            - heygen/avatar-6-turbo/talking-avatar
+            - heygen/avatar-6/talking-avatar
+            - heygen/avatar-iv/talking-avatar
+            - heygen/video-1/image-to-video
+            - heygen/video-1/reference-to-video
+            - heygen/video-1/text-to-video
+            - heygen/video-translate/video-translate
+            - heygen/voice-1-turbo/text-to-speech
+            - heygen/voice-1/text-to-speech
+            - ideogram/4.5/edit
+            - ideogram/4.5/text-to-image
+            - ideogram/4.6/edit
+            - ideogram/4.6/text-to-image
+            - ideogram/character/edit
+            - ideogram/character/text-to-image
+            - ideogram/remove-background/edit
             - ideogram/vector-1/edit
             - ideogram/vector-1/text-to-image
             - j1b/jib-mix-qwen-image-lora/text-to-image
             - j1b/jib-mix-qwen-image/text-to-image
-            - kling/2.1-master/image-to-video
-            - kling/2.1-master/text-to-video
             - kling/2.1/image-to-video
             - kling/2.5-turbo/image-to-video
             - kling/2.5-turbo/text-to-video
@@ -3216,16 +3946,29 @@ components:
             - kling/3.0/character-animation
             - kling/3.0/image-to-video
             - kling/3.0/text-to-video
+            - kling/4.0-flash/image-to-video
+            - kling/4.0-flash/reference-to-video
+            - kling/4.0-flash/text-to-video
+            - kling/4.0-flash/video-edit
             - kling/4.0/image-to-video
             - kling/4.0/reference-to-video
             - kling/4.0/text-to-video
             - kling/4.0/video-edit
             - kling/4.0/video-extend
+            - kling/4.5-preview/image-to-video
+            - kling/4.5-preview/text-to-video
+            - kling/4.5-preview/upscale
             - kling/avatar-2.0/talking-avatar
+            - kling/image-4.0-long/edit
+            - kling/image-4.0-long/text-to-image
+            - kling/image-4.0-set/text-to-image
+            - kling/image-4.0/edit
+            - kling/image-4.0/text-to-image
             - kling/o3/image-to-video
             - kling/o3/reference-to-video
             - kling/o3/text-to-video
             - kling/o3/video-edit
+            - kling/video-to-audio/video-to-audio
             - krea/2-large/text-to-image
             - krea/2-medium-turbo/text-to-image
             - krea/2-medium/text-to-image
@@ -3240,16 +3983,63 @@ components:
             - lightricks/ltx-2-19b/video-extend
             - lightricks/ltx-2.3-lora/image-to-video
             - lightricks/ltx-2.3-lora/text-to-video
+            - lightricks/ltx-2.5-pro/image-to-video
+            - lightricks/ltx-2.5-pro/text-to-video
+            - lightricks/ltx-2.5/audio-to-video
             - lightricks/ltx-2.5/image-to-video
             - lightricks/ltx-2.5/text-to-video
+            - luma/ray-3.2/image-to-video
+            - luma/ray-3.2/text-to-video
+            - luma/ray-3.2/video-edit
+            - luma/uni-1-max/edit
+            - luma/uni-1-max/text-to-image
+            - luma/uni-1/edit
+            - luma/uni-1/text-to-image
+            - meigen-ai/infinitetalk-v1/lip-sync
+            - meigen-ai/infinitetalk-v1/talking-avatar
+            - meituan/longcat-avatar-1.6/talking-avatar
+            - meshy/n1/retexture
+            - meshy/relief/image-to-3d
+            - meshy/t2.5/image-to-3d
+            - meshy/t2.5/text-to-3d
+            - meshy/t2/image-to-3d
+            - meshy/t2/text-to-3d
+            - meshy/tools/animate
+            - meshy/tools/rig
+            - meshy/v7.5/image-to-3d
+            - meshy/v7.5/text-to-3d
+            - meshy/v7/retexture
+            - meta/muse-image-1.0/edit
+            - meta/muse-image-1.0/text-to-image
+            - meta/muse-image-2/edit
+            - meta/muse-image-2/text-to-image
+            - meta/muse-video-2/image-to-video
+            - meta/muse-video-2/reference-to-video
+            - meta/muse-video-2/text-to-video
+            - meta/muse-video-2/video-edit
+            - meta/muse-video-2/video-extend
+            - microsoft/mai-image-2.7-flash/edit
+            - microsoft/mai-image-2.7-flash/text-to-image
+            - microsoft/mai-image-2.7/edit
+            - microsoft/mai-image-2.7/text-to-image
+            - midjourney/v8/text-to-image
+            - midjourney/video-v1/image-to-video
             - minimax/h3-360-orbit/image-to-video
             - minimax/h3-character-swap/video-edit
             - minimax/h3-edit/video-edit
             - minimax/h3-highspeed/image-to-video
             - minimax/h3-highspeed/reference-to-video
             - minimax/h3-highspeed/text-to-video
+            - minimax/h3-image-highspeed/edit
+            - minimax/h3-image-highspeed/text-to-image
             - minimax/h3-image-lora/edit
             - minimax/h3-image-lora/text-to-image
+            - minimax/h3-image-open-lora/edit
+            - minimax/h3-image-open-lora/text-to-image
+            - minimax/h3-image-open/edit
+            - minimax/h3-image-open/text-to-image
+            - minimax/h3-image/edit
+            - minimax/h3-image/text-to-image
             - minimax/h3-lite/image-to-video
             - minimax/h3-lite/reference-to-video
             - minimax/h3-lite/text-to-video
@@ -3257,6 +4047,8 @@ components:
             - minimax/h3-lora/reference-to-video
             - minimax/h3-lora/text-to-video
             - minimax/h3-lora/video-extend
+            - minimax/h3-max-turbo/image-to-video
+            - minimax/h3-max-turbo/text-to-video
             - minimax/h3-max/image-to-video
             - minimax/h3-max/text-to-video
             - minimax/h3-max/video-extend
@@ -3273,27 +4065,28 @@ components:
             - minimax/h3/reference-to-video
             - minimax/h3/text-to-video
             - minimax/h3/video-extend
+            - minimax/hailuo-2.3/image-to-video
             - minimax/music-3.0/text-to-audio
             - minimax/speech-2.8-hd/text-to-speech
             - minimax/speech-2.8-turbo/text-to-speech
+            - mureka/stem-separation/audio-separation
+            - mureka/v9.5/text-to-audio
+            - mureka/v9.5/video-to-audio
+            - mureka/v9/text-to-audio
             - neta-art/neta-lumina/text-to-image
-            - openai/gpt-4o-mini-transcribe/speech-to-text
-            - openai/gpt-4o-transcribe-diarize/speech-to-text
-            - openai/gpt-4o-transcribe/speech-to-text
+            - nvidia/nemotron-3.5-transcribe/speech-to-text
             - openai/gpt-image-2.5-flare/edit
             - openai/gpt-image-2.5-flare/text-to-image
             - openai/gpt-image-2.5-sunburst/edit
             - openai/gpt-image-2.5-sunburst/text-to-image
+            - openai/gpt-image-2.6-economy/edit
+            - openai/gpt-image-2.6-economy/text-to-image
+            - openai/gpt-image-2.6-flare/edit
+            - openai/gpt-image-2.6-flare/text-to-image
+            - openai/gpt-image-2.6-sunburst/edit
+            - openai/gpt-image-2.6-sunburst/text-to-image
             - openai/gpt-image-2/edit
             - openai/gpt-image-2/text-to-image
-            - openai/gpt-live-transcribe/realtime-transcription
-            - openai/gpt-realtime-2.1-mini/realtime
-            - openai/gpt-realtime-2.1/realtime
-            - openai/gpt-transcribe/realtime-transcription
-            - openai/gpt-transcribe/speech-to-text
-            - openai/tts-1-hd/text-to-speech
-            - openai/tts-1/text-to-speech
-            - openai/whisper-1/speech-to-text
             - openmoss/moss-image-lora/text-to-image
             - openmoss/moss-image/text-to-image
             - pixverse/v6-effects/image-to-video
@@ -3303,6 +4096,10 @@ components:
             - pixverse/v6/reference-to-video
             - pixverse/v6/text-to-video
             - pixverse/v6/video-extend
+            - pixverse/v7/image-to-video
+            - pixverse/v7/reference-to-video
+            - pixverse/v7/text-to-video
+            - popnow/3d-to-video-v1/video-edit
             - popnow/anime-to-real-v1/edit
             - popnow/background-remover-v1/edit
             - popnow/background-remover-video-v1/video-edit
@@ -3310,49 +4107,96 @@ components:
             - popnow/face-enhancer-v1/edit
             - popnow/face-enhancer-video-v1/video-edit
             - popnow/face-swap-pro-v1/edit
-            - popnow/face-swap-v1-plus/edit
             - popnow/face-swap-v1/edit
             - popnow/face-swap-video-v1/video-edit
+            - popnow/film-realism-v1/edit
             - popnow/foley-v1/video-to-audio
             - popnow/head-swap-v1/edit
             - popnow/image-expander-v1/edit
             - popnow/image-upscaler-v1/upscale
             - popnow/lip-sync-v1/lip-sync
             - popnow/look-alike-v1/edit
+            - popnow/motion-control-flash/character-animation
             - popnow/music-remover-v1/video-edit
             - popnow/object-eraser-v1/edit
             - popnow/object-extractor-v1/edit
+            - popnow/outfit-changer-v1/edit
             - popnow/photo-colorizer-v1/edit
             - popnow/photo-restorer-v1/edit
             - popnow/photo-to-anime-v1/edit
             - popnow/pose-changer-v1/edit
             - popnow/relight-v1/edit
+            - popnow/relight-video-v1/video-edit
             - popnow/shadow-remover-v1/edit
+            - popnow/talking-avatar-flash/talking-avatar
             - popnow/talking-avatar-v1/talking-avatar
             - popnow/video-eraser-v1/video-edit
+            - popnow/video-extend-flash/video-extend
             - popnow/video-restorer-v1/video-edit
             - popnow/video-translator-v1/video-translate
             - popnow/video-upscaler-v1/upscale
             - popnow/vocal-isolator-v1/audio-separation
-            - popnow/voice-cleaner-v1/audio-to-audio
             - prefect/pony-xl-lora/text-to-image
             - prefect/pony-xl/text-to-image
+            - pruna-ai/p-h3-image-lora/edit
+            - pruna-ai/p-h3-image-lora/text-to-image
+            - pruna-ai/p-h3-image/edit
+            - pruna-ai/p-h3-image/text-to-image
             - pruna-ai/p-image-lora/edit
             - pruna-ai/p-image-lora/text-to-image
+            - pruna-ai/p-video-2-pro-lipsync/lip-sync
+            - pruna-ai/p-video-2-pro-replace/video-edit
             - pruna-ai/p-video-2-pro/image-to-video
             - pruna-ai/p-video-2-pro/reference-to-video
             - pruna-ai/p-video-2-pro/talking-avatar
             - pruna-ai/p-video-2-pro/text-to-video
             - recraft/20b-svg/text-to-image
             - recraft/v4-vector/text-to-image
+            - recraft/v4.1-flash/text-to-image
+            - recraft/v4.1/text-to-image
             - resemble-ai/chatterbox-v1/text-to-speech
             - sand-ai/davinci-magihuman/image-to-video
             - sand-ai/davinci-magihuman/text-to-video
+            - sand-ai/magi-2/image-to-video
+            - sand-ai/magi-2/reference-to-video
+            - sand-ai/magi-2/text-to-video
+            - skyreels/v4-fast/image-to-video
+            - skyreels/v4-fast/reference-to-video
+            - skyreels/v4-fast/text-to-video
+            - skyreels/v4/image-to-video
+            - skyreels/v4/reference-to-video
+            - skyreels/v4/text-to-video
             - suno/v6-mini/text-to-audio
             - suno/v6-wild/text-to-audio
+            - suno/v6.1-wild/text-to-audio
+            - suno/v6.1/audio-cover
+            - suno/v6.1/audio-extend
+            - suno/v6.1/audio-inpaint
+            - suno/v6.1/text-to-audio
+            - suno/v6/audio-cover
+            - suno/v6/audio-extend
+            - suno/v6/audio-inpaint
+            - suno/v6/audio-separation
             - suno/v6/text-to-audio
+            - sync/lipsync-2-pro/lip-sync
+            - sync/lipsync-2/lip-sync
+            - sync/lipsync-3/lip-sync
+            - tencent/hunyuan-3d-pro/image-to-3d
+            - tencent/hunyuan-3d-pro/text-to-3d
+            - tencent/hunyuan-3d-rapid/image-to-3d
+            - tencent/hunyuan-3d-rapid/text-to-3d
+            - tencent/hunyuan-image-3.5-preview/edit
+            - tencent/hunyuan-image-3.5-preview/text-to-image
             - tencent/hunyuan-video-1.5/image-to-video
             - tencent/hunyuan-video-1.5/text-to-video
+            - tencent/vega-image-1.5-pro/edit
+            - tencent/vega-image-1.5-pro/text-to-image
+            - tencent/vega-video-1.5-lite/image-to-video
+            - tencent/vega-video-1.5-lite/reference-to-video
+            - tencent/vega-video-1.5-lite/text-to-video
+            - tencent/vega-video-1.5-pro/image-to-video
+            - tencent/vega-video-1.5-pro/reference-to-video
+            - tencent/vega-video-1.5-pro/text-to-video
             - topaz/astra/upscale
             - topaz/bloom/upscale
             - topaz/denoise-sharpen/edit
@@ -3363,16 +4207,34 @@ components:
             - topaz/video-ai/video-edit
             - tripo/h3.1/image-to-3d
             - tripo/h3.1/text-to-3d
+            - tripo/h3.5/image-to-3d
+            - tripo/h3.5/text-to-3d
             - tripo/p1/image-to-3d
+            - tripo/tools/animate
+            - tripo/tools/convert
+            - tripo/tools/retexture
+            - tripo/tools/rig
             - veed/dubbing-pro/video-translate
             - veed/dubbing/video-translate
+            - veed/fabric-1.0/talking-avatar
+            - veed/lipsync-2.0/lip-sync
+            - vidu/q3-mix/reference-to-video
             - vidu/q3-pro/image-to-video
             - vidu/q3-turbo/image-to-video
             - vidu/q3-turbo/video-extend
             - vidu/q3/image-to-video
             - vidu/q4-preview/image-to-video
             - vidu/q4-preview/reference-to-video
+            - vidu/q4-preview/text-to-video
+            - vidu/q4-preview/video-edit
             - vidu/q4-preview/video-extend
+            - xai/grok-imagine-image-2.0/edit
+            - xai/grok-imagine-image-2.0/text-to-image
+            - xai/grok-imagine-video-1.5-lite/image-to-video
+            - xai/grok-imagine-video-1.5-lite/text-to-video
+            - xai/grok-imagine-video-1.5/image-to-video
+            - xai/grok-imagine-video-1.5/reference-to-video
+            - xai/grok-imagine-video-1.5/text-to-video
             - xai/grok-stt/speech-to-text
             - xai/grok-tts/text-to-speech
         input:
@@ -3405,6 +4267,10 @@ components:
             type: string
             maxLength: 256
           description: "Optional key-value pairs for your own bookkeeping (for example an order ID or your end user's ID): at most 16 keys of up to 40 characters, string values of up to 256 characters, and at most 4096 bytes encoded. Stored with the task and shown in the console log detail; never sent to the model and never part of the price or of the Idempotency-Key fingerprint. Removed together with the prompt when the task content is deleted or expires. Invalid metadata returns 400 before anything is reserved."
+        productionId:
+          type: string
+          maxLength: 40
+          description: Optional production id (prod_...) from POST /api/v1/productions. The task's hold must fit in the production's remaining budget and is recorded against it; the task is still held and billed on your PopNow balance as usual. Only the personal API key that opened the production can use it.
         expectedCostUsd:
           type: string
           pattern: "^[0-9]+(\\.[0-9]{1,9})?$"
@@ -4150,7 +5016,7 @@ components:
         availableCredits:
           type: integer
           format: int64
-          description: Legacy display projection of available USD, truncated toward zero at 1 credit = $0.001. Use availableUsd for the exact API wallet balance.
+          description: Legacy display projection of available USD, truncated toward zero at 1 credit = $0.001. Use availableUsd for the exact balance.
           deprecated: true
         heldCredits:
           type: integer
@@ -4166,15 +5032,15 @@ components:
         availableUsd:
           type: string
           pattern: "^-?[0-9]+(\\.[0-9]{1,9})?$"
-          description: "Exact USD in the independent API wallet. Legacy alias: available."
+          description: "Exact USD in the PopNow balance behind this key (the same balance the account uses on popnow.ai; 1 credit = $0.001). Legacy alias: available."
         heldUsd:
           type: string
           pattern: "^-?[0-9]+(\\.[0-9]{1,9})?$"
-          description: "Exact USD in the independent API wallet. Legacy alias: held."
+          description: "Exact USD in the PopNow balance behind this key (the same balance the account uses on popnow.ai; 1 credit = $0.001). Legacy alias: held."
         totalUsd:
           type: string
           pattern: "^-?[0-9]+(\\.[0-9]{1,9})?$"
-          description: "Exact USD in the independent API wallet. Legacy alias: total."
+          description: "Exact USD in the PopNow balance behind this key (the same balance the account uses on popnow.ai; 1 credit = $0.001). Legacy alias: total."
     BalanceEnvelope:
       allOf:
         - $ref: "#/components/schemas/EnvelopeBase"
@@ -6115,7 +6981,7 @@ components:
         available_usd:
           type: string
           pattern: "^-?[0-9]+(\\.[0-9]{1,9})?$"
-          description: Independent API wallet available balance.
+          description: Available PopNow balance in USD.
         spent_usd:
           type: string
           pattern: "^-?[0-9]+(\\.[0-9]{1,9})?$"
@@ -6363,3 +7229,432 @@ components:
                       command:
                         type: string
                         description: Shell command that installs the skill into personalDir.
+    OpenProductionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - budgetUsd
+      properties:
+        budgetUsd:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)(\\.[0-9]{1,9})?$"
+          maxLength: 30
+          description: Total budget in USD, above 0 and at most 10000, up to nine decimal places.
+        title:
+          type: string
+          maxLength: 120
+          description: Optional short name.
+        project:
+          type: string
+          maxLength: 128
+          description: Optional label of your own.
+        quoteId:
+          type: string
+          description: The quoteId from the quote call. Send it only after the budget is approved.
+        maxUsd:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)(\\.[0-9]{1,9})?$"
+          description: Optional explicit approval; must equal budgetUsd.
+        currency:
+          type: string
+          enum:
+            - USD
+          description: Optional; only USD.
+    RaiseProductionBudgetRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - budgetUsd
+      properties:
+        budgetUsd:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)(\\.[0-9]{1,9})?$"
+          maxLength: 30
+          description: New total budget in USD, above the current total and at most 10000.
+        quoteId:
+          type: string
+          description: The quoteId from the quote call. Send it only after the new total is approved.
+        maxUsd:
+          type: string
+          pattern: "^(0|[1-9][0-9]*)(\\.[0-9]{1,9})?$"
+          description: Optional explicit approval; must equal budgetUsd.
+        currency:
+          type: string
+          enum:
+            - USD
+          description: Optional; only USD.
+    ProductionOpenQuote:
+      type: object
+      required:
+        - needsConfirmation
+        - currency
+        - quoteId
+        - expiresAt
+        - budgetUsd
+        - availableUsd
+      properties:
+        needsConfirmation:
+          type: boolean
+          const: true
+        currency:
+          type: string
+          enum:
+            - USD
+        quoteId:
+          type: string
+          description: Send it back with the same body to open the production.
+        expiresAt:
+          type: string
+          format: date-time
+          description: The quoteId stops working after this time (30 minutes).
+        budgetUsd:
+          $ref: "#/components/schemas/USDString"
+        availableUsd:
+          allOf:
+            - $ref: "#/components/schemas/USDString"
+          description: Your available PopNow balance now.
+    ProductionBudgetQuote:
+      type: object
+      required:
+        - needsConfirmation
+        - currency
+        - quoteId
+        - expiresAt
+        - currentBudgetUsd
+        - newBudgetUsd
+        - availableUsd
+      properties:
+        needsConfirmation:
+          type: boolean
+          const: true
+        currency:
+          type: string
+          enum:
+            - USD
+        quoteId:
+          type: string
+          description: Send it back with the same body to raise the budget.
+        expiresAt:
+          type: string
+          format: date-time
+          description: The quoteId stops working after this time (30 minutes).
+        currentBudgetUsd:
+          $ref: "#/components/schemas/USDString"
+        newBudgetUsd:
+          $ref: "#/components/schemas/USDString"
+        availableUsd:
+          allOf:
+            - $ref: "#/components/schemas/USDString"
+          description: Your available PopNow balance now.
+    ProductionOpened:
+      type: object
+      required:
+        - needsConfirmation
+        - production
+      properties:
+        needsConfirmation:
+          type: boolean
+          const: false
+        production:
+          $ref: "#/components/schemas/Production"
+    Production:
+      type: object
+      required:
+        - id
+        - title
+        - project
+        - state
+        - currency
+        - budgetUsd
+        - spentUsd
+        - reservedUsd
+        - remainingUsd
+        - createdAt
+        - lastActivityAt
+        - idleExpiresAt
+        - expiresAt
+      properties:
+        id:
+          type: string
+          description: prod_...
+        title:
+          type: string
+        project:
+          type: string
+        state:
+          type: string
+          enum:
+            - open
+            - closed
+            - expired
+          description: Computed as of the response, so a production past its idle or 7-day limit reads expired right away.
+        currency:
+          type: string
+          enum:
+            - USD
+        budgetUsd:
+          $ref: "#/components/schemas/USDString"
+        spentUsd:
+          allOf:
+            - $ref: "#/components/schemas/USDString"
+          description: Settled charges of tasks run in this production, net of refunds.
+        reservedUsd:
+          allOf:
+            - $ref: "#/components/schemas/USDString"
+          description: Holds of tasks still running.
+        remainingUsd:
+          allOf:
+            - $ref: "#/components/schemas/USDString"
+          description: budgetUsd minus spentUsd and reservedUsd, never below 0. A task whose hold is larger is refused.
+        endedBy:
+          type: string
+          enum:
+            - agent
+            - user
+            - idle
+            - lifetime
+            - admin
+          description: "Who or what ended it: agent (this API or the developer MCP), user (the console), idle (24 hours without activity), lifetime (7 days) or admin. Only once it has ended."
+        endedAt:
+          type: string
+          format: date-time
+          description: Only once it has ended.
+        createdAt:
+          type: string
+          format: date-time
+        lastActivityAt:
+          type: string
+          format: date-time
+          description: Last open, task submission or budget raise.
+        idleExpiresAt:
+          type: string
+          format: date-time
+          description: lastActivityAt plus 24 hours.
+        expiresAt:
+          type: string
+          format: date-time
+          description: createdAt plus 7 days; raising the budget does not extend it.
+    ProductionList:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Production"
+        nextCursor:
+          type: string
+          description: Pass as cursor for the next page; omitted on the last page.
+    ProductionEvent:
+      type: object
+      required:
+        - id
+        - kind
+        - amountUsd
+        - budgetAfterUsd
+        - spentAfterUsd
+        - reservedAfterUsd
+        - createdAt
+      properties:
+        id:
+          type: string
+          description: pev_...
+        kind:
+          type: string
+          enum:
+            - opened
+            - call_submitted
+            - call_settled
+            - call_refunded
+            - budget_raised
+            - closed
+            - expired
+        taskId:
+          type: string
+          description: The task the event is about (task events only).
+        groupId:
+          type: string
+        tool:
+          type: string
+          description: "What submitted the task: create_task for the REST API, or the developer MCP tool name."
+        amountUsd:
+          allOf:
+            - $ref: "#/components/schemas/USDString"
+          description: "The amount this event moved: the budget when opened, the hold, the charge, the refund, the increase of a raise; 0 when it ended."
+        budgetAfterUsd:
+          $ref: "#/components/schemas/USDString"
+        spentAfterUsd:
+          $ref: "#/components/schemas/USDString"
+        reservedAfterUsd:
+          $ref: "#/components/schemas/USDString"
+        detail:
+          type: object
+          additionalProperties: true
+          description: "Optional non-monetary details: model, ended_by, post_settle (a refund after settlement) or reconciled (recorded by the periodic check)."
+        createdAt:
+          type: string
+          format: date-time
+    ProductionEventList:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProductionEvent"
+        nextCursor:
+          type: string
+          description: The last event id on this page; pass it as after. Omitted on the last page.
+  examples:
+    ProductionOpenQuoteRequest:
+      summary: Quote a $10 budget
+      value:
+        budgetUsd: "10"
+        title: Spring launch reel
+        project: campaign-2026-q4
+    ProductionOpenConfirmRequest:
+      summary: Open it after approval (with an Idempotency-Key header)
+      value:
+        budgetUsd: "10"
+        title: Spring launch reel
+        project: campaign-2026-q4
+        quoteId: <quoteId from the quote>
+        maxUsd: "10"
+    ProductionOpenQuote:
+      value:
+        code: 200
+        msg: success
+        data:
+          needsConfirmation: true
+          currency: USD
+          quoteId: q1.4f9c2b7e01d3a8c6.7b1e9f0a2c4d6e8f
+          expiresAt: "2026-11-24T17:36:10Z"
+          budgetUsd: "10"
+          availableUsd: "42.5"
+    ProductionOpened:
+      value:
+        code: 200
+        msg: success
+        data:
+          needsConfirmation: false
+          production:
+            id: prod_01jbr2k8m4n6p8q0s2t4v6x8z0
+            title: Spring launch reel
+            project: campaign-2026-q4
+            state: open
+            currency: USD
+            budgetUsd: "10"
+            spentUsd: "0"
+            reservedUsd: "0"
+            remainingUsd: "10"
+            createdAt: "2026-11-24T17:06:10Z"
+            lastActivityAt: "2026-11-24T17:06:10Z"
+            idleExpiresAt: "2026-11-25T17:06:10Z"
+            expiresAt: "2026-12-01T17:06:10Z"
+    ProductionList:
+      value:
+        code: 200
+        msg: success
+        data:
+          items:
+            - id: prod_01jbr2k8m4n6p8q0s2t4v6x8z0
+              title: Spring launch reel
+              project: campaign-2026-q4
+              state: open
+              currency: USD
+              budgetUsd: "10"
+              spentUsd: "1.25"
+              reservedUsd: "0.5"
+              remainingUsd: "8.25"
+              createdAt: "2026-11-24T17:06:10Z"
+              lastActivityAt: "2026-11-24T17:12:00Z"
+              idleExpiresAt: "2026-11-25T17:12:00Z"
+              expiresAt: "2026-12-01T17:06:10Z"
+          nextCursor: 1763975170000000000:prod_01jbr2k8m4n6p8q0s2t4v6x8z0
+    ProductionClosed:
+      value:
+        code: 200
+        msg: success
+        data:
+          id: prod_01jbr2k8m4n6p8q0s2t4v6x8z0
+          title: Spring launch reel
+          project: campaign-2026-q4
+          state: closed
+          currency: USD
+          budgetUsd: "10"
+          spentUsd: "2.4"
+          reservedUsd: "0"
+          remainingUsd: "7.6"
+          endedBy: agent
+          endedAt: "2026-11-24T18:00:00Z"
+          createdAt: "2026-11-24T17:06:10Z"
+          lastActivityAt: "2026-11-24T17:40:00Z"
+          idleExpiresAt: "2026-11-25T17:40:00Z"
+          expiresAt: "2026-12-01T17:06:10Z"
+    ProductionEvents:
+      value:
+        code: 200
+        msg: success
+        data:
+          items:
+            - id: pev_01jbr2k8m4n6p8q0s2t4v6x8z1
+              kind: opened
+              amountUsd: "10"
+              budgetAfterUsd: "10"
+              spentAfterUsd: "0"
+              reservedAfterUsd: "0"
+              createdAt: "2026-11-24T17:06:10Z"
+            - id: pev_01jbr2m1c3e5g7j9l1n3q5s7u9
+              kind: call_submitted
+              taskId: job_01jbr2m0b2d4f6h8k0m2p4r6t8
+              tool: create_task
+              amountUsd: "0.15"
+              budgetAfterUsd: "10"
+              spentAfterUsd: "0"
+              reservedAfterUsd: "0.15"
+              createdAt: "2026-11-24T17:07:00Z"
+          nextCursor: pev_01jbr2m1c3e5g7j9l1n3q5s7u9
+    ProductionRaiseQuoteRequest:
+      summary: Quote a new total of $25
+      value:
+        budgetUsd: "25"
+    ProductionRaiseConfirmRequest:
+      summary: Raise it after approval (with an Idempotency-Key header)
+      value:
+        budgetUsd: "25"
+        quoteId: <quoteId from the quote>
+        maxUsd: "25"
+    ProductionRaiseQuote:
+      value:
+        code: 200
+        msg: success
+        data:
+          needsConfirmation: true
+          currency: USD
+          quoteId: q1.5h2x9c1e4b6d7091.4b5c6d7e8f9a0b1c
+          expiresAt: "2026-11-24T17:45:00Z"
+          currentBudgetUsd: "10"
+          newBudgetUsd: "25"
+          availableUsd: "42.5"
+    ProductionRaised:
+      value:
+        code: 200
+        msg: success
+        data:
+          needsConfirmation: false
+          production:
+            id: prod_01jbr2k8m4n6p8q0s2t4v6x8z0
+            title: Spring launch reel
+            project: campaign-2026-q4
+            state: open
+            currency: USD
+            budgetUsd: "25"
+            spentUsd: "8.5"
+            reservedUsd: "1.2"
+            remainingUsd: "15.3"
+            createdAt: "2026-11-24T17:06:10Z"
+            lastActivityAt: "2026-11-24T17:16:00Z"
+            idleExpiresAt: "2026-11-25T17:16:00Z"
+            expiresAt: "2026-12-01T17:06:10Z"
